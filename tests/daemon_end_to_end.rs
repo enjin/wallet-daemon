@@ -11,9 +11,9 @@ use std::time::Duration;
 use subxt::ext::frame_decode::extrinsics::decode_extrinsic;
 use subxt_signer::sr25519;
 use support::{
-    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CURRENT_BLOCK, Daemon, FUEL_TANK_INNER_CALL,
-    FUEL_TANK_PAYLOAD_1031, FUEL_TANK_PAYLOAD_1041, MockPlatform, PendingTx, PopulateBehaviour,
-    Runtime, SignBehaviour,
+    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CURRENT_BLOCK, Daemon, FUEL_TANK, FUEL_TANK_INNER_CALL,
+    FUEL_TANK_PAYLOAD_1031, FUEL_TANK_PAYLOAD_1041, FUEL_TANK_RULE_SET, MockPlatform, PendingTx,
+    PopulateBehaviour, Runtime, SIGNATURE_PAYLOAD_VERSION_2, SignBehaviour,
 };
 
 /// Generous, because a cold `cargo test` may still be linking the binary.
@@ -56,7 +56,7 @@ fn managed_wallet(root: [u8; 32], external_id: i64) -> [u8; 32] {
 
 #[tokio::test]
 async fn a_fuel_tank_dispatch_is_signed_for_its_caller_by_the_fuel_tank_wallet() {
-    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1031, FUEL_TANK_PAYLOAD_1031, &[]).await;
+    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1031, FUEL_TANK_PAYLOAD_1031, &[], &[]).await;
 }
 
 #[tokio::test]
@@ -64,15 +64,38 @@ async fn a_fuel_tank_dispatch_on_matrixchain_1041_keeps_the_settings_it_was_sent
     // The layout that made the rule set optional and added `create_account`
     // after the signature, with `create_account` set as in the payload
     // reported from canary.
-    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1041, FUEL_TANK_PAYLOAD_1041, &[1]).await;
+    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1041, FUEL_TANK_PAYLOAD_1041, &[1], &[]).await;
+}
+
+#[tokio::test]
+async fn a_fuel_tank_dispatch_names_its_fuel_tank_and_rule_set_on_signature_payload_version_2() {
+    // A runtime that reports `RequireSignaturePayloadVersion` 2 refuses a
+    // signature that does not start with the fuel tank and the rule set, and
+    // a runtime that does not report it refuses one that does.
+    let tank_and_rule_set = [&FUEL_TANK[..], &FUEL_TANK_RULE_SET.to_le_bytes()].concat();
+    assert_fuel_tank_dispatch_signed(
+        SIGNATURE_PAYLOAD_VERSION_2,
+        FUEL_TANK_PAYLOAD_1041,
+        &[1],
+        &tank_and_rule_set,
+    )
+    .await;
 }
 
 /// Have the daemon on `runtime` sign `payload`, a fuel tank dispatch by
 /// wallet 42 with a fuel tank signature from wallet 7, and check what it
-/// submits. The settings must end with `after_signature`, as sent.
-async fn assert_fuel_tank_dispatch_signed(runtime: Runtime, payload: &str, after_signature: &[u8]) {
+/// submits. The settings must end with `after_signature`, as sent, and the
+/// signature must be over `signed_first` and then the call, wallet 42 and the
+/// expiry.
+async fn assert_fuel_tank_dispatch_signed(
+    runtime: Runtime,
+    payload: &str,
+    after_signature: &[u8],
+    signed_first: &[u8],
+) {
     // A fuel tank's RequireSignature rule checks a signature over the inner
-    // call, the account dispatching it and an expiry block. The dispatching
+    // call, the account dispatching it and an expiry block, after the fuel
+    // tank and the rule set from payload version 2 on. The dispatching
     // account is the wallet signing the extrinsic, the signature comes from
     // another wallet, and both are derived from the daemon's key; so this
     // pins down which key plays which role.
@@ -147,10 +170,17 @@ async fn assert_fuel_tank_dispatch_signed(runtime: Runtime, payload: &str, after
         CURRENT_BLOCK + 64,
         "the signature outlives the extrinsic's mortality"
     );
-    let message = [&FUEL_TANK_INNER_CALL[..], &caller, &expiry.to_le_bytes()].concat();
+    let message = [
+        signed_first,
+        &FUEL_TANK_INNER_CALL,
+        &caller,
+        &expiry.to_le_bytes(),
+    ]
+    .concat();
     assert!(
         sr25519::verify(&signature, &message, &sr25519::PublicKey(fuel_tank_wallet)),
-        "the fuel tank signature must be wallet 7's, over the call, wallet 42 and the expiry; logs:\n{}",
+        "the fuel tank signature must be wallet 7's, over {} and then the call, wallet 42 and the expiry; logs:\n{}",
+        hex::encode(signed_first),
         daemon.dump_logs()
     );
     assert!(

@@ -10,6 +10,9 @@
 
 #![allow(dead_code)]
 
+#[path = "../../src/test_fixtures.rs"]
+mod test_fixtures;
+
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::service::service_fn;
@@ -56,6 +59,10 @@ pub const FUEL_TANK_PAYLOAD_1041: &str = concat!(
     // Some: use_none_origin, pays_remaining_fee, no signature, create_account
     "0100000001",
 );
+/// The fuel tank both payloads name, as the account inside the `MultiAddress`.
+pub const FUEL_TANK: [u8; 32] = [9; 32];
+/// The rule set both payloads name.
+pub const FUEL_TANK_RULE_SET: u32 = 1;
 /// The call inside both fuel tank payloads: `System.remark(0x2a)`.
 pub const FUEL_TANK_INNER_CALL: [u8; 4] = [0, 0, 4, 0x2a];
 /// The block the mock reports as current.
@@ -70,6 +77,9 @@ pub struct Runtime {
     fixture: &'static str,
     spec_version: u32,
     transaction_version: u32,
+    /// The `FuelTanks.RequireSignaturePayloadVersion` constant to add to the
+    /// fixture; `None` serves the fixture as captured, without it.
+    signature_payload_version: Option<u8>,
 }
 
 /// Canary Matrixchain 1031, the runtime `MockPlatform::start` serves, from
@@ -78,6 +88,7 @@ pub const CANARY_MATRIX_1031: Runtime = Runtime {
     fixture: "canary_matrix_metadata.scale",
     spec_version: 1031,
     transaction_version: 12,
+    signature_payload_version: None,
 };
 /// Canary Matrixchain 1041, with the fuel tank layout Matrixchain 1040
 /// introduced, from block
@@ -86,16 +97,23 @@ pub const CANARY_MATRIX_1041: Runtime = Runtime {
     fixture: "canary_matrix_1041_metadata.scale",
     spec_version: 1041,
     transaction_version: 14,
+    signature_payload_version: None,
+};
+/// `CANARY_MATRIX_1041` as a runtime whose `RequireSignature` rule verifies
+/// payload version 2 would report it. No such runtime was released when the
+/// fixture was captured, so the constant is added to it when it is served.
+pub const SIGNATURE_PAYLOAD_VERSION_2: Runtime = Runtime {
+    signature_payload_version: Some(2),
+    ..CANARY_MATRIX_1041
 };
 
 impl Runtime {
     fn metadata_bytes(&self) -> Vec<u8> {
-        let path = format!(
-            "{}/tests/fixtures/{}",
-            env!("CARGO_MANIFEST_DIR"),
-            self.fixture
-        );
-        std::fs::read(&path).expect("metadata fixture missing")
+        let metadata = test_fixtures::metadata_bytes(self.fixture);
+        match self.signature_payload_version {
+            Some(version) => test_fixtures::with_signature_payload_version(&metadata, &[version]),
+            None => metadata,
+        }
     }
 }
 
