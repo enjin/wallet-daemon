@@ -1,3 +1,4 @@
+use scale_info::{PortableRegistry, TypeDef};
 use std::fmt;
 use std::marker::PhantomData;
 use subxt::Metadata;
@@ -24,8 +25,10 @@ const DEFAULT_SETTINGS: [u8; 256] = {
 
 /// The pallet constant a runtime sets to say which bytes a `RequireSignature` rule verifies. A
 /// runtime without it verifies version 1: the call, the caller and the expiry block. From version
-/// 2 on, the fuel tank and the rule set come first, so that a signature is good for only one rule
-/// set of one fuel tank. Neither version is accepted by a runtime that expects the other.
+/// 2 on, the chain's genesis hash, the fuel tank, the rule set and a nonce come first, so that a
+/// signature is good for only one rule set of one fuel tank on one chain, and the nonce is also a
+/// field of the signature in the dispatch settings. Neither version is accepted by a runtime that
+/// expects the other.
 const PAYLOAD_VERSION_CONSTANT: &str = "RequireSignaturePayloadVersion";
 
 /// Sign the fuel tank's inner call and replace its signature using the chain's call layout.
@@ -34,10 +37,16 @@ const PAYLOAD_VERSION_CONSTANT: &str = "RequireSignaturePayloadVersion";
 /// and which bytes are signed (see [`PAYLOAD_VERSION_CONSTANT`]), independently for each network
 /// and chain. Both are read from `metadata` on every call, so they follow a runtime upgrade as
 /// soon as the caller passes the upgraded runtime's metadata.
+///
+/// `public_key` and `nonce` are the account that signs the extrinsic carrying `tx` and the nonce
+/// it signs it with, on the chain whose genesis hash is `genesis_hash`. From version 2 on the
+/// signature names that nonce, so the runtime accepts it in that extrinsic only.
 pub fn sign_dispatch(
     tx: &[u8],
     metadata: &Metadata,
+    genesis_hash: [u8; 32],
     public_key: [u8; 32],
+    nonce: u64,
     expiration_block: u32,
     sign: impl FnOnce(&[u8]) -> [u8; 64],
 ) -> Result<Vec<u8>, String> {
@@ -85,14 +94,35 @@ pub fn sign_dispatch(
         .iter()
         .position(|(name, _)| name == "signature")
         .ok_or("dispatch settings is missing its signature field")?;
+
+    // What a version 2 runtime verifies ahead of the call. The nonce is encoded as the type of the
+    // signature's own nonce field, so the bytes signed are the bytes that field is sent as.
+    let mut message = Vec::new();
+    let mut named_nonce = None;
+    if payload_version(metadata)? >= 2 {
+        let types = metadata.types();
+        let nonce_type = field_type(types, settings_type, "signature")
+            .and_then(|signature| field_type(types, signature, "nonce"))
+            .ok_or("this runtime's fuel tank signature has no nonce field to sign for")?;
+        message.extend_from_slice(&genesis_hash);
+        let (range, type_id) = tank.ok_or("fuel tank call is missing its fuel tank")?;
+        message.extend_from_slice(tank_account(&tx[range], type_id, metadata)?);
+        let (range, type_id) = rule_set.ok_or("fuel tank call is missing its rule set")?;
+        message.extend_from_slice(named_rule_set(&tx[range], type_id, metadata)?);
+        let nonce = Value::unnamed_variant("Some", [Value::u128(nonce.into())]);
+        scale::encode_as_type(&nonce, nonce_type, types, &mut message)
+            .map_err(|e| format!("encoding fuel tank signature nonce: {e}"))?;
+        named_nonce = Some(nonce);
+    }
+
     let mut encode_settings = |signature: [u8; 64]| {
-        fields[signature_index].1 = Value::unnamed_variant(
-            "Some",
-            [Value::named_composite([
-                ("signature", Value::from_bytes(signature)),
-                ("expiry_block", Value::u128(expiration_block.into())),
-            ])],
-        );
+        let mut expirable_signature = vec![
+            ("signature", Value::from_bytes(signature)),
+            ("expiry_block", Value::u128(expiration_block.into())),
+        ];
+        expirable_signature.extend(named_nonce.clone().map(|nonce| ("nonce", nonce)));
+        fields[signature_index].1 =
+            Value::unnamed_variant("Some", [Value::named_composite(expirable_signature)]);
         let settings = Value::unnamed_variant("Some", [Value::named_composite(fields.clone())]);
         let mut encoded = Vec::new();
         scale::encode_as_type(&settings, settings_type, metadata.types(), &mut encoded)
@@ -102,13 +132,6 @@ pub fn sign_dispatch(
     // Encode a placeholder first, so settings that cannot be encoded fail before anything is signed.
     encode_settings([0; 64])?;
 
-    let mut message = Vec::new();
-    if payload_version(metadata)? >= 2 {
-        let (range, type_id) = tank.ok_or("fuel tank call is missing its fuel tank")?;
-        message.extend_from_slice(tank_account(&tx[range], type_id, metadata)?);
-        let (range, type_id) = rule_set.ok_or("fuel tank call is missing its rule set")?;
-        message.extend_from_slice(named_rule_set(&tx[range], type_id, metadata)?);
-    }
     message.extend_from_slice(&tx[call]);
     message.extend_from_slice(&public_key);
     message.extend_from_slice(&expiration_block.to_le_bytes());
@@ -130,6 +153,24 @@ fn payload_version(metadata: &Metadata) -> Result<u8, String> {
         Some([version]) => Ok(*version),
         Some(_) => Err(format!("{PAYLOAD_VERSION_CONSTANT} is not a u8")),
     }
+}
+
+/// The type of the field `name` of the struct `type_id`, or of the struct inside it when
+/// `type_id` is an `Option`.
+fn field_type(types: &PortableRegistry, type_id: u32, name: &str) -> Option<u32> {
+    let mut ty = types.resolve(type_id)?;
+    if let TypeDef::Variant(option) = &ty.type_def {
+        let some = option.variants.iter().find(|some| some.name == "Some")?;
+        ty = types.resolve(some.fields.first()?.ty.id)?;
+    }
+    let TypeDef::Composite(composite) = &ty.type_def else {
+        return None;
+    };
+    let field = composite
+        .fields
+        .iter()
+        .find(|field| field.name.as_deref() == Some(name))?;
+    Some(field.ty.id)
 }
 
 /// The encoded account of a fuel tank given as `MultiAddress::Id`, which is how the runtime signs
@@ -339,7 +380,8 @@ impl<R: TypeResolver> Visitor for Measure<R> {
 mod tests {
     use super::*;
     use crate::test_fixtures::{
-        load_metadata_from, metadata_bytes, with_signature_payload_version,
+        as_signature_payload_version_2, load_metadata_from, metadata_bytes, with_signature_nonce,
+        with_signature_payload_version,
     };
     use hex_literal::hex;
     use parity_scale_codec::{Compact, Decode, Encode};
@@ -401,10 +443,34 @@ mod tests {
 
     /// The account every `dispatch` names as its fuel tank.
     const TANK: [u8; 32] = [9; 32];
+    /// The genesis hash of the chain every call is signed for.
+    const GENESIS: [u8; 32] = [0x11; 32];
+    /// The nonce of the extrinsic every call is signed for.
+    const NONCE: u32 = 3;
+    /// What a version 2 runtime verifies ahead of the call, for `TANK` and rule set 7. Written
+    /// out, rather than built from the input.
+    const SIGNED_FIRST: [u8; 73] = hex!(
+        "1111111111111111111111111111111111111111111111111111111111111111" // genesis hash
+        "0909090909090909090909090909090909090909090909090909090909090909" // fuel tank
+        "07000000" // rule set, as a little-endian u32 with no `Some` before it
+        "0103000000" // Some(nonce)
+    );
+    /// `Some(NONCE)` as the last field of the signature in the settings of a version 2 runtime.
+    const NONCE_FIELD: [u8; 5] = hex!("0103000000");
 
-    /// `fixture` as a runtime that sets `RequireSignaturePayloadVersion` to `value` reports it.
-    fn with_payload_version(fixture: &str, value: &[u8]) -> Metadata {
-        let bytes = with_signature_payload_version(&metadata_bytes(fixture), value);
+    /// `fixture` as a runtime reports it that sets `RequireSignaturePayloadVersion` to `value`,
+    /// and that has a nonce in its fuel tank signature if `with_nonce`.
+    fn with_payload_version(fixture: &str, value: &[u8], with_nonce: bool) -> Metadata {
+        let mut bytes = metadata_bytes(fixture);
+        if with_nonce {
+            bytes = with_signature_nonce(&bytes);
+        }
+        Metadata::decode_from(&with_signature_payload_version(&bytes, value)).unwrap()
+    }
+
+    /// `fixture` as a runtime that verifies payload version 2 reports it.
+    fn payload_version_2(fixture: &str) -> Metadata {
+        let bytes = as_signature_payload_version_2(&metadata_bytes(fixture));
         Metadata::decode_from(&bytes).unwrap()
     }
 
@@ -422,25 +488,27 @@ mod tests {
     }
 
     /// As [`assert_signed`], for a runtime that verifies payload version 2: the signature is over
-    /// `tank_and_rule_set`, and only then the inner call, caller and expiry.
+    /// `signed_first` (the chain, the fuel tank, the rule set and the nonce), and only then the
+    /// inner call, caller and expiry. `after_signature` starts with the signature's nonce field.
     fn assert_signed_after(
         metadata: &Metadata,
         input: &[u8],
-        tank_and_rule_set: &[u8],
+        signed_first: &[u8],
         inner: &[u8],
         expected_flags: (bool, bool),
         after_signature: &[u8],
     ) {
         let signer = Keypair::from_secret_key([7; 32]).unwrap();
-        let mut expected_message = tank_and_rule_set.to_vec();
+        let mut expected_message = signed_first.to_vec();
         expected_message.extend(inner);
         expected_message.extend(CALLER);
         expected_message.extend(EXPIRY.to_le_bytes());
-        let output = sign_dispatch(input, metadata, CALLER, EXPIRY, |message| {
+        let sign = |message: &[u8]| {
             assert_eq!(message, expected_message);
             signer.sign(message).0
-        })
-        .unwrap();
+        };
+        let nonce = NONCE.into();
+        let output = sign_dispatch(input, metadata, GENESIS, CALLER, nonce, EXPIRY, sign).unwrap();
         assert_eq!(&output[..2], &input[..2]);
         let before = decode_fields(metadata, input);
         let after = decode_fields(metadata, &output);
@@ -470,10 +538,13 @@ mod tests {
 
     /// Check that `input` is refused without anything being signed, and return why.
     fn assert_refused(metadata: &Metadata, input: &[u8]) -> String {
-        sign_dispatch(input, metadata, CALLER, EXPIRY, |_| {
-            panic!("must not sign a refused call")
-        })
-        .unwrap_err()
+        assert_refused_with_nonce(metadata, input, NONCE.into())
+    }
+
+    /// As [`assert_refused`], when the extrinsic that carries `input` has the nonce `nonce`.
+    fn assert_refused_with_nonce(metadata: &Metadata, input: &[u8], nonce: u64) -> String {
+        let sign = |_: &[u8]| panic!("must not sign a refused call");
+        sign_dispatch(input, metadata, GENESIS, CALLER, nonce, EXPIRY, sign).unwrap_err()
     }
 
     fn dispatch(
@@ -702,11 +773,13 @@ mod tests {
                 let input = dispatch(&metadata, "dispatch", &[0], &call, &[0]);
                 let signer = Keypair::from_secret_key([7; 32]).unwrap();
                 let message = [&call[..], &CALLER, &EXPIRY.to_le_bytes()].concat();
-                let output = sign_dispatch(&input, &metadata, CALLER, EXPIRY, |signed| {
+                let sign = |signed: &[u8]| {
                     assert_eq!(signed, message);
                     signer.sign(signed).0
-                })
-                .unwrap();
+                };
+                let nonce = NONCE.into();
+                let output =
+                    sign_dispatch(&input, &metadata, GENESIS, CALLER, nonce, EXPIRY, sign).unwrap();
                 // `decode_fields` builds values and recurses without bound, so check the bytes
                 // directly: everything up to the trailing `None` settings is unchanged.
                 let (unchanged, settings) = output.split_at(input.len() - 1);
@@ -797,80 +870,91 @@ mod tests {
     }
 
     #[test]
-    fn signs_the_fuel_tank_and_rule_set_for_a_runtime_on_payload_version_2() {
+    fn signs_the_chain_fuel_tank_rule_set_and_nonce_for_a_runtime_on_payload_version_2() {
         for fixture in CURRENT_RUNTIMES {
-            let metadata = with_payload_version(fixture, &[2]);
+            let metadata = payload_version_2(fixture);
+            // A signature the Platform sent, for another nonce, is replaced like any other.
+            let mut signed = vec![1, 1, 0, 1];
+            signed.extend([3; 64]);
+            signed.extend(42u32.to_le_bytes());
+            signed.extend([1, 9, 0, 0, 0, 1]);
             for (settings, flags, create_account) in [
                 (vec![0], (false, false), 0),
                 (vec![1, 1, 1, 0, 1], (true, true), 1),
+                (signed, (true, false), 1),
             ] {
                 let input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &settings);
-                // Written out, rather than built from the input: the 32 bytes of the fuel tank,
-                // then rule set 7 as a little-endian u32, with no `Some` before it.
-                let tank_and_rule_set = hex!(
-                    "0909090909090909090909090909090909090909090909090909090909090909"
-                    "07000000"
-                );
+                let after_signature = [&NONCE_FIELD[..], &[create_account]].concat();
                 assert_signed_after(
                     &metadata,
                     &input,
-                    &tank_and_rule_set,
+                    &SIGNED_FIRST,
                     REMARK,
                     flags,
-                    &[create_account],
+                    &after_signature,
                 );
             }
         }
 
         // The payload reported from canary: its own fuel tank, and rule set 0.
-        let metadata = with_payload_version("canary_matrix_1041_metadata.scale", &[2]);
-        let tank_and_rule_set = hex!(
+        let metadata = payload_version_2("canary_matrix_1041_metadata.scale");
+        let signed_first = hex!(
+            "1111111111111111111111111111111111111111111111111111111111111111"
             "0cd36b073e92cfd50ac15e013227822d81dc65e6307331321b1e927b436c02b9"
             "00000000"
+            "0103000000"
         );
+        let after_signature = [&NONCE_FIELD[..], &[1]].concat();
         assert_signed_after(
             &metadata,
             ORIGINAL,
-            &tank_and_rule_set,
+            &signed_first,
             INNER,
             (false, false),
-            &[1],
+            &after_signature,
         );
     }
 
     #[test]
     fn chooses_the_payload_from_the_version_the_runtime_reports() {
         let fixture = "canary_matrix_1041_metadata.scale";
-        let tank_and_rule_set = [&TANK[..], &7u32.to_le_bytes()].concat();
-        for (version, signed_first) in [
-            // Without the constant, and below 2: the call, the caller and the expiry alone.
-            (None, &[][..]),
-            (Some(0), &[]),
-            (Some(1), &[]),
-            // From 2 on, the fuel tank and the rule set come first.
-            (Some(2), &tank_and_rule_set),
-            (Some(3), &tank_and_rule_set),
-            (Some(u8::MAX), &tank_and_rule_set),
-        ] {
+        let rule_set_7 = [1, 7, 0, 0, 0];
+        // Without the constant, and below 2: the call, the caller and the expiry alone, and a
+        // signature without a nonce.
+        for version in [None, Some(0), Some(1)] {
             let metadata = match version {
                 None => editable(fixture),
-                Some(version) => with_payload_version(fixture, &[version]),
+                Some(version) => with_payload_version(fixture, &[version], false),
             };
-            let input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
+            let input = dispatch(&metadata, "dispatch", &rule_set_7, REMARK, &[0]);
+            assert_signed(&metadata, &input, REMARK, (false, false), &[0]);
+        }
+        // From 2 on, the chain, the fuel tank, the rule set and the nonce come first.
+        for version in [2, 3, u8::MAX] {
+            let metadata = with_payload_version(fixture, &[version], true);
+            let input = dispatch(&metadata, "dispatch", &rule_set_7, REMARK, &[0]);
+            let after_signature = [&NONCE_FIELD[..], &[0]].concat();
             assert_signed_after(
                 &metadata,
                 &input,
-                signed_first,
+                &SIGNED_FIRST,
                 REMARK,
                 (false, false),
-                &[0],
+                &after_signature,
             );
+
+            // The nonce it verifies has to be sent in the signature, so a runtime whose
+            // signature has no field for it is refused.
+            let metadata = with_payload_version(fixture, &[version], false);
+            let input = dispatch(&metadata, "dispatch", &rule_set_7, REMARK, &[0]);
+            let error = assert_refused(&metadata, &input);
+            assert!(error.contains("no nonce field"), "{error}");
         }
 
         // A constant that is not a u8 says nothing about what to sign.
         for value in [&[][..], &[2, 0, 0, 0]] {
-            let metadata = with_payload_version(fixture, value);
-            let input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
+            let metadata = with_payload_version(fixture, value, true);
+            let input = dispatch(&metadata, "dispatch", &rule_set_7, REMARK, &[0]);
             let error = assert_refused(&metadata, &input);
             assert!(error.contains("is not a u8"), "{error}");
         }
@@ -880,40 +964,48 @@ mod tests {
     fn payload_version_2_signs_a_rule_set_that_is_not_optional() {
         // No runtime pairs the legacy layout with the constant; the rule set is read by its type
         // either way.
-        let metadata = with_payload_version("enjin_relay_1070_metadata.scale", &[2]);
+        let metadata = payload_version_2("enjin_relay_1070_metadata.scale");
         let input = dispatch(&metadata, "dispatch", &7u32.to_le_bytes(), REMARK, &[0]);
-        let tank_and_rule_set = [&TANK[..], &7u32.to_le_bytes()].concat();
         assert_signed_after(
             &metadata,
             &input,
-            &tank_and_rule_set,
+            &SIGNED_FIRST,
             REMARK,
             (false, false),
-            &[],
+            &NONCE_FIELD,
         );
     }
 
     #[test]
-    fn payload_version_2_refuses_a_dispatch_it_cannot_name_the_rule_set_or_fuel_tank_of() {
+    fn payload_version_2_refuses_a_dispatch_it_cannot_sign_every_part_of() {
         for fixture in CURRENT_RUNTIMES {
-            let metadata = with_payload_version(fixture, &[2]);
+            let metadata = payload_version_2(fixture);
 
             // No rule set: the runtime checks the signature against each rule set it tries.
-            let input = dispatch(&metadata, "dispatch", &[0], REMARK, &[0]);
-            let error = assert_refused(&metadata, &input);
+            let unnamed = dispatch(&metadata, "dispatch", &[0], REMARK, &[0]);
+            let error = assert_refused(&metadata, &unnamed);
             assert!(error.contains("names no rule set"), "{error}");
 
             // A fuel tank that is not `MultiAddress::Id`, here `Address32`.
-            let mut input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
-            input[2] = 3;
-            let error = assert_refused(&metadata, &input);
+            let mut by_address = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
+            by_address[2] = 3;
+            let error = assert_refused(&metadata, &by_address);
             assert!(error.contains("as an account id"), "{error}");
 
-            // Both are still signed for a runtime on version 1, which signs neither.
+            // A nonce that the runtime's nonce type cannot hold.
+            let input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
+            let too_large = u64::from(u32::MAX) + 1;
+            let error = assert_refused_with_nonce(&metadata, &input, too_large);
+            assert!(error.contains("signature nonce"), "{error}");
+
+            // All three are still signed for a runtime on version 1, which signs none of them.
             let metadata = load_metadata_from(fixture);
-            assert_signed(&metadata, &input, REMARK, (false, false), &[0]);
-            let input = dispatch(&metadata, "dispatch", &[0], REMARK, &[0]);
-            assert_signed(&metadata, &input, REMARK, (false, false), &[0]);
+            for input in [unnamed, by_address] {
+                assert_signed(&metadata, &input, REMARK, (false, false), &[0]);
+            }
+            let signer = Keypair::from_secret_key([7; 32]).unwrap();
+            let sign = |message: &[u8]| signer.sign(message).0;
+            sign_dispatch(&input, &metadata, GENESIS, CALLER, too_large, EXPIRY, sign).unwrap();
         }
     }
 }

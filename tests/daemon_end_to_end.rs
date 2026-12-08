@@ -6,18 +6,22 @@
 
 mod support;
 
+use parity_scale_codec::{Compact, Encode};
 use schnorrkel::derive::{ChainCode, Derivation};
 use std::time::Duration;
 use subxt::ext::frame_decode::extrinsics::decode_extrinsic;
 use subxt_signer::sr25519;
 use support::{
-    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CURRENT_BLOCK, Daemon, FUEL_TANK, FUEL_TANK_INNER_CALL,
-    FUEL_TANK_PAYLOAD_1031, FUEL_TANK_PAYLOAD_1041, FUEL_TANK_RULE_SET, MockPlatform, PendingTx,
-    PopulateBehaviour, Runtime, SIGNATURE_PAYLOAD_VERSION_2, SignBehaviour,
+    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CANARY_MATRIX_GENESIS, CURRENT_BLOCK, Daemon,
+    FUEL_TANK, FUEL_TANK_INNER_CALL, FUEL_TANK_PAYLOAD_1031, FUEL_TANK_PAYLOAD_1041,
+    FUEL_TANK_RULE_SET, MockPlatform, PendingTx, PopulateBehaviour, Runtime,
+    SIGNATURE_PAYLOAD_VERSION_2, SignBehaviour,
 };
 
 /// Generous, because a cold `cargo test` may still be linking the binary.
 const BOOT: Duration = Duration::from_secs(30);
+/// The account nonce of the wallet that dispatches the fuel tank calls.
+const DISPATCHER_NONCE: u32 = 5;
 /// Long enough for the 1s/2s/4s/8s backoff to become unmistakable.
 const OUTAGE_WINDOW: Duration = Duration::from_secs(20);
 
@@ -68,25 +72,35 @@ async fn a_fuel_tank_dispatch_on_matrixchain_1041_keeps_the_settings_it_was_sent
 }
 
 #[tokio::test]
-async fn a_fuel_tank_dispatch_names_its_fuel_tank_and_rule_set_on_signature_payload_version_2() {
+async fn a_fuel_tank_dispatch_on_signature_payload_version_2_is_signed_for_one_use() {
     // A runtime that reports `RequireSignaturePayloadVersion` 2 refuses a
-    // signature that does not start with the fuel tank and the rule set, and
-    // a runtime that does not report it refuses one that does.
-    let tank_and_rule_set = [&FUEL_TANK[..], &FUEL_TANK_RULE_SET.to_le_bytes()].concat();
+    // signature that does not start with the chain's genesis hash, the fuel
+    // tank, the rule set and the nonce it names, and a runtime that does not
+    // report it refuses one that does. The nonce named is the extrinsic's
+    // own, so the runtime accepts the signature in that extrinsic only.
+    let nonce = [&[1][..], &DISPATCHER_NONCE.to_le_bytes()].concat();
+    let signed_first = [
+        &CANARY_MATRIX_GENESIS[..],
+        &FUEL_TANK,
+        &FUEL_TANK_RULE_SET.to_le_bytes(),
+        &nonce,
+    ]
+    .concat();
+    // The nonce is the signature's last field, before `create_account`.
+    let after_signature = [&nonce[..], &[1]].concat();
     assert_fuel_tank_dispatch_signed(
         SIGNATURE_PAYLOAD_VERSION_2,
         FUEL_TANK_PAYLOAD_1041,
-        &[1],
-        &tank_and_rule_set,
+        &after_signature,
+        &signed_first,
     )
     .await;
 }
 
 /// Have the daemon on `runtime` sign `payload`, a fuel tank dispatch by
 /// wallet 42 with a fuel tank signature from wallet 7, and check what it
-/// submits. The settings must end with `after_signature`, as sent, and the
-/// signature must be over `signed_first` and then the call, wallet 42 and the
-/// expiry.
+/// submits. The settings must end with `after_signature`, and the signature
+/// must be over `signed_first` and then the call, wallet 42 and the expiry.
 async fn assert_fuel_tank_dispatch_signed(
     runtime: Runtime,
     payload: &str,
@@ -94,12 +108,14 @@ async fn assert_fuel_tank_dispatch_signed(
     signed_first: &[u8],
 ) {
     // A fuel tank's RequireSignature rule checks a signature over the inner
-    // call, the account dispatching it and an expiry block, after the fuel
-    // tank and the rule set from payload version 2 on. The dispatching
+    // call, the account dispatching it and an expiry block, after the chain,
+    // the fuel tank, the rule set and a nonce from payload version 2 on. The
+    // dispatching
     // account is the wallet signing the extrinsic, the signature comes from
     // another wallet, and both are derived from the daemon's key; so this
     // pins down which key plays which role.
     let platform = MockPlatform::start_with(runtime).await;
+    platform.set_account_nonce(DISPATCHER_NONCE);
     platform.set_tx_page(
         None,
         vec![PendingTx::fuel_tank("ft-1", payload, "42", Some("7"))],
@@ -134,6 +150,16 @@ async fn assert_fuel_tank_dispatch_signed(
         [&[0][..], &caller].concat(),
         "MultiAddress::Id of wallet 42"
     );
+    let extensions = decoded.transaction_extension_payload().unwrap();
+    let nonce = extensions
+        .iter()
+        .find(|e| e.name() == "CheckNonce")
+        .unwrap();
+    assert_eq!(
+        &extrinsic[nonce.range()],
+        Compact(DISPATCHER_NONCE).encode(),
+        "the extrinsic is signed with wallet 42's nonce"
+    );
     let argument = |name: &str| {
         let argument = decoded.call_data().find(|a| a.name() == name).unwrap();
         argument.range()
@@ -163,7 +189,7 @@ async fn assert_fuel_tank_dispatch_signed(
     assert_eq!(
         &settings[72..],
         after_signature,
-        "the settings after the signature must be kept as sent"
+        "the settings after the expiry: the nonce on payload version 2, then the rest as sent"
     );
     assert_eq!(
         expiry,

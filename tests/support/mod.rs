@@ -63,6 +63,12 @@ pub const FUEL_TANK_PAYLOAD_1041: &str = concat!(
 pub const FUEL_TANK: [u8; 32] = [9; 32];
 /// The rule set both payloads name.
 pub const FUEL_TANK_RULE_SET: u32 = 1;
+/// The genesis hash of Canary Matrixchain, the chain every pending transaction
+/// is for.
+pub const CANARY_MATRIX_GENESIS: [u8; 32] = [
+    0xa3, 0x77, 0x25, 0xfd, 0x89, 0x43, 0xd2, 0xa5, 0x24, 0xcb, 0x7e, 0xcc, 0x65, 0xda, 0x43, 0x8f,
+    0x9f, 0xa6, 0x44, 0xdb, 0x78, 0xba, 0x24, 0xdc, 0xd0, 0x00, 0x3e, 0x2f, 0x95, 0x64, 0x5e, 0x8f,
+];
 /// The call inside both fuel tank payloads: `System.remark(0x2a)`.
 pub const FUEL_TANK_INNER_CALL: [u8; 4] = [0, 0, 4, 0x2a];
 /// The block the mock reports as current.
@@ -77,9 +83,9 @@ pub struct Runtime {
     fixture: &'static str,
     spec_version: u32,
     transaction_version: u32,
-    /// The `FuelTanks.RequireSignaturePayloadVersion` constant to add to the
-    /// fixture; `None` serves the fixture as captured, without it.
-    signature_payload_version: Option<u8>,
+    /// Whether to serve the fixture as a runtime that verifies fuel tank
+    /// signature payload version 2 reports it, rather than as captured.
+    signature_payload_version_2: bool,
 }
 
 /// Canary Matrixchain 1031, the runtime `MockPlatform::start` serves, from
@@ -88,7 +94,7 @@ pub const CANARY_MATRIX_1031: Runtime = Runtime {
     fixture: "canary_matrix_metadata.scale",
     spec_version: 1031,
     transaction_version: 12,
-    signature_payload_version: None,
+    signature_payload_version_2: false,
 };
 /// Canary Matrixchain 1041, with the fuel tank layout Matrixchain 1040
 /// introduced, from block
@@ -97,22 +103,24 @@ pub const CANARY_MATRIX_1041: Runtime = Runtime {
     fixture: "canary_matrix_1041_metadata.scale",
     spec_version: 1041,
     transaction_version: 14,
-    signature_payload_version: None,
+    signature_payload_version_2: false,
 };
 /// `CANARY_MATRIX_1041` as a runtime whose `RequireSignature` rule verifies
 /// payload version 2 would report it. No such runtime was released when the
-/// fixture was captured, so the constant is added to it when it is served.
+/// fixture was captured, so the constant `RequireSignaturePayloadVersion` and
+/// the signature's nonce are added to it when it is served.
 pub const SIGNATURE_PAYLOAD_VERSION_2: Runtime = Runtime {
-    signature_payload_version: Some(2),
+    signature_payload_version_2: true,
     ..CANARY_MATRIX_1041
 };
 
 impl Runtime {
     fn metadata_bytes(&self) -> Vec<u8> {
         let metadata = test_fixtures::metadata_bytes(self.fixture);
-        match self.signature_payload_version {
-            Some(version) => test_fixtures::with_signature_payload_version(&metadata, &[version]),
-            None => metadata,
+        if self.signature_payload_version_2 {
+            test_fixtures::as_signature_payload_version_2(&metadata)
+        } else {
+            metadata
         }
     }
 }
@@ -325,6 +333,12 @@ impl MockPlatform {
                 next_cursor.map(str::to_string),
             ),
         );
+    }
+
+    /// The nonce `GetAccountNonce` reports for every account, until the mock
+    /// accepts a signed transaction.
+    pub fn set_account_nonce(&self, nonce: u32) {
+        self.state.nonce.store(nonce as usize, Ordering::SeqCst);
     }
 
     pub fn set_sign_behaviour(&self, behaviour: SignBehaviour) {
