@@ -335,12 +335,6 @@ impl MockPlatform {
         );
     }
 
-    /// The nonce `GetAccountNonce` reports for every account, until the mock
-    /// accepts a signed transaction.
-    pub fn set_account_nonce(&self, nonce: u32) {
-        self.state.nonce.store(nonce as usize, Ordering::SeqCst);
-    }
-
     pub fn set_sign_behaviour(&self, behaviour: SignBehaviour) {
         *self.state.sign_behaviour.lock().unwrap() = behaviour;
     }
