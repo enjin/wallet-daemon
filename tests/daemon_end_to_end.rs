@@ -11,10 +11,10 @@ use std::time::Duration;
 use subxt::ext::frame_decode::extrinsics::decode_extrinsic;
 use subxt_signer::sr25519;
 use support::{
-    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CANARY_MATRIX_GENESIS, CURRENT_BLOCK, Daemon,
-    FUEL_TANK, FUEL_TANK_INNER_CALL, FUEL_TANK_PAYLOAD_1031, FUEL_TANK_PAYLOAD_1041,
-    FUEL_TANK_RULE_SET, MockPlatform, PendingTx, PopulateBehaviour, Runtime,
-    SIGNATURE_PAYLOAD_VERSION_2, SignBehaviour,
+    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CANARY_MATRIX_1044, CANARY_MATRIX_GENESIS,
+    CURRENT_BLOCK, Daemon, FUEL_TANK, FUEL_TANK_INNER_CALL, FUEL_TANK_PAYLOAD_1031,
+    FUEL_TANK_PAYLOAD_1041, FUEL_TANK_RULE_SET, MockPlatform, PendingTx, PopulateBehaviour,
+    Runtime, SIGNATURE_PAYLOAD_VERSION_2, SignBehaviour,
 };
 
 /// Generous, because a cold `cargo test` may still be linking the binary.
@@ -87,6 +87,28 @@ async fn a_fuel_tank_dispatch_on_signature_payload_version_2_names_its_chain_and
     let after_signature = [no_nonce[0], 1];
     assert_fuel_tank_dispatch_signed(
         SIGNATURE_PAYLOAD_VERSION_2,
+        FUEL_TANK_PAYLOAD_1041,
+        &after_signature,
+        &signed_first,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_fuel_tank_dispatch_on_matrixchain_1044_names_its_chain_and_fuel_tank() {
+    // The same as above for the runtime as Canary Matrixchain reports it,
+    // rather than a fixture edited to model one.
+    let no_nonce = [0];
+    let signed_first = [
+        &CANARY_MATRIX_GENESIS[..],
+        &FUEL_TANK,
+        &FUEL_TANK_RULE_SET.to_le_bytes(),
+        &no_nonce,
+    ]
+    .concat();
+    let after_signature = [no_nonce[0], 1];
+    assert_fuel_tank_dispatch_signed(
+        CANARY_MATRIX_1044,
         FUEL_TANK_PAYLOAD_1041,
         &after_signature,
         &signed_first,

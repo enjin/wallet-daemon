@@ -392,6 +392,12 @@ mod tests {
         "canary_relay_1080_metadata.scale",
     ];
 
+    // The first runtime on payload version 2, captured the same way from a finalized block on
+    // 2026-12-11:
+    // canary-matrixchain, spec 1044:
+    // 0x871ac18cc0d764153f9638dd029763acf228ab20048a9e9c9cf15c19bc85e61d
+    const CANARY_MATRIX_1044: &str = "canary_matrix_1044_metadata.scale";
+
     // Decode with runtime metadata independently of the signing helper, and reject any trailing data.
     fn decode_fields(metadata: &Metadata, bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         let info = metadata
@@ -959,5 +965,45 @@ mod tests {
                 assert_signed(&metadata, &input, REMARK, (false, false), &[0]);
             }
         }
+    }
+
+    #[test]
+    fn signs_payload_version_2_for_canary_matrixchain_1044_as_captured() {
+        // The runtime as the chain reports it, rather than a fixture edited to model one: it sets
+        // the constant to 2, and its signature ends with an optional u32 nonce.
+        let metadata = load_metadata_from(CANARY_MATRIX_1044);
+        assert_eq!(payload_version(&metadata), Ok(2));
+
+        // A signature the Platform sent, here one that names nonce 9, is replaced by one that
+        // names none.
+        let mut signed = vec![1, 1, 0, 1];
+        signed.extend([3; 64]);
+        signed.extend(42u32.to_le_bytes());
+        signed.extend([1, 9, 0, 0, 0, 1]);
+        for (settings, flags, create_account) in [
+            (vec![0], (false, false), 0),
+            (vec![1, 1, 1, 0, 1], (true, true), 1),
+            (signed, (true, false), 1),
+        ] {
+            let input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &settings);
+            let after_signature = [&NONCE_FIELD[..], &[create_account]].concat();
+            assert_signed_after(
+                &metadata,
+                &input,
+                &SIGNED_FIRST,
+                REMARK,
+                flags,
+                &after_signature,
+            );
+        }
+
+        let unnamed = dispatch(&metadata, "dispatch", &[0], REMARK, &[0]);
+        let error = assert_refused(&metadata, &unnamed);
+        assert!(error.contains("names no rule set"), "{error}");
+
+        let mut by_address = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
+        by_address[2] = 3;
+        let error = assert_refused(&metadata, &by_address);
+        assert!(error.contains("as an account id"), "{error}");
     }
 }

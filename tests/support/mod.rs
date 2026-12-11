@@ -114,6 +114,16 @@ pub const SIGNATURE_PAYLOAD_VERSION_2: Runtime = Runtime {
     ..CANARY_MATRIX_1041
 };
 
+/// Canary Matrixchain 1044, the first runtime whose `RequireSignature` rule
+/// verifies payload version 2, served as captured from block
+/// 0x871ac18cc0d764153f9638dd029763acf228ab20048a9e9c9cf15c19bc85e61d.
+pub const CANARY_MATRIX_1044: Runtime = Runtime {
+    fixture: "canary_matrix_1044_metadata.scale",
+    spec_version: 1044,
+    transaction_version: 17,
+    signature_payload_version_2: false,
+};
+
 impl Runtime {
     fn metadata_bytes(&self) -> Vec<u8> {
         let metadata = test_fixtures::metadata_bytes(self.fixture);
