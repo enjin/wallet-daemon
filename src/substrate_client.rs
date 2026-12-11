@@ -352,6 +352,34 @@ mod tests {
         );
     }
 
+    /// The abandon (dummy) extrinsic is signed with `DUMMY_TX_MORTALITY` against
+    /// the block the daemon was handed, whatever its number. For periods above
+    /// 4096 `Era::mortal` quantizes the phase, so the runtime re-derives a birth
+    /// block below the signing block whenever the signing block is not on the
+    /// quantization grid; the committed hash then no longer matches
+    /// `system.block_hash(birth)` and the signature is rejected.
+    #[test]
+    fn abandon_extrinsic_verifies_at_any_signing_block() {
+        let metadata = load_enjin_matrix_v14_metadata();
+        let client = build_client(metadata, enjin_matrix_genesis());
+        let signer = sr25519::dev::alice();
+        for signing_block in 1000u64..1008 {
+            let params = TestParams {
+                nonce: 3,
+                tip: 0,
+                mortality: TestMortality::well_formed(crate::DUMMY_TX_MORTALITY, signing_block),
+            };
+            let payload = remark_payload(vec![0]);
+            let signed = sign_with_subxt(&client, signing_block, &payload, &params, &signer);
+            assert!(
+                try_verify(&signed, &signer, &params, enjin_matrix_genesis()),
+                "abandon extrinsic signed at block {signing_block} does not verify \
+                 (DUMMY_TX_MORTALITY={} quantizes the era birth away from the signing block)",
+                crate::DUMMY_TX_MORTALITY,
+            );
+        }
+    }
+
     #[test]
     fn canary_matrix_signed_extrinsic_verifies() {
         // Canary Matrix has the same TxExtension layout as Enjin Matrix
