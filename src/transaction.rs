@@ -960,7 +960,9 @@ impl TransactionProcessor {
                 payload = match fuel_tank::sign_dispatch(
                     &payload,
                     client_at_block.metadata_ref(),
+                    chain_info::get_genesis_hash(network, chain).0,
                     pubkey_bytes,
+                    correct_nonce,
                     expiration_block,
                     |message| ft_signer.sign(message).0,
                 ) {

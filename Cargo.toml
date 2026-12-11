@@ -44,6 +44,10 @@ sp-core = { version = "*", default-features = false, features = ["std"] } # matc
 bip39 = { version = "2.2.0", features = ["rand"] }
 hex-literal = "1.1.0"
 scale-info-legacy = "0.4.2"
+# Reads the layout of DispatchSettings from the chain's type registry, and edits fixture
+# registries in tests. Already in the graph via subxt; the version must match the one
+# subxt-metadata uses.
+scale-info = "2.11.6"
 aes-gcm = "0.10.3"
 argon2 = "0.5"
 rand = "0.10.0"
@@ -53,9 +57,6 @@ clap = { version = "4.6.1", features = ["derive"] }
 [dev-dependencies]
 tempfile = "3.15"
 sp-crypto-hashing = "0.1"
-# Edits fixture type registries to model runtimes that change DispatchSettings. Already in the
-# graph via subxt; the version must match the one subxt-metadata uses.
-scale-info = "2.11.6"
 # Derives the public keys of the daemon's managed wallets in the end-to-end tests, which never
 # see its secret. Already in the graph via subxt-signer.
 schnorrkel = "0.11"

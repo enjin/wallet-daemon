@@ -1,3 +1,4 @@
+use scale_info::TypeDef;
 use std::fmt;
 use std::marker::PhantomData;
 use subxt::Metadata;
@@ -26,10 +27,18 @@ const DEFAULT_SETTINGS: [u8; 256] = {
 /// In particular, neither the rule-set ID nor the trailing dispatch settings have a fixed size.
 /// Metadata selects the legacy layout or the one introduced in Relaychain 1080 / Matrixchain 1040,
 /// independently for each network and chain.
+///
+/// It also selects what is signed. Until Matrixchain 1044 the signature covers the inner call, the
+/// caller and the expiry block. From then on its `ExpirableSignature` has a `nonce` field, and the
+/// signature also covers the chain's genesis hash, the tank, the rule set and that nonce (see
+/// `pallet_fuel_tanks::signature_payload`). `nonce` is the nonce of the caller's extrinsic that
+/// carries the dispatch, so the signature passes in that extrinsic only.
 pub fn sign_dispatch(
     tx: &[u8],
     metadata: &Metadata,
+    genesis_hash: [u8; 32],
     public_key: [u8; 32],
+    nonce: u64,
     expiration_block: u32,
     sign: impl FnOnce(&[u8]) -> [u8; 64],
 ) -> Result<Vec<u8>, String> {
@@ -50,6 +59,8 @@ pub fn sign_dispatch(
     let mut remaining = &tx[2..];
     let mut call = None;
     let mut settings = None;
+    let mut tank = None;
+    let mut rule_set = None;
     for field in &info.args {
         let start = tx.len() - remaining.len();
         decode_with_visitor(&mut remaining, field.id, metadata.types(), Measure::new())
@@ -58,6 +69,8 @@ pub fn sign_dispatch(
         match field.name.as_ref() {
             "call" => call = Some(range),
             "settings" => settings = Some((range, field.id)),
+            "tank_id" => tank = Some(range),
+            "rule_set_id" => rule_set = Some(range),
             _ => {}
         }
     }
@@ -73,14 +86,42 @@ pub fn sign_dispatch(
         .iter()
         .position(|(name, _)| name == "signature")
         .ok_or("dispatch settings is missing its signature field")?;
+
+    // Everything the newer signature covers ahead of the call, and the nonce it names.
+    let mut prefix = Vec::new();
+    let mut signed_nonce = None;
+    if let Some(nonce_type) = signature_nonce_type(metadata, settings_type) {
+        let [0, tank_account @ ..] = &tx[tank.ok_or("fuel tank call is missing its tank")?] else {
+            return Err("the fuel tank must be addressed by its account id".into());
+        };
+        let [1, rule_set_id @ ..] =
+            &tx[rule_set.ok_or("fuel tank call is missing its rule set")?]
+        else {
+            return Err(
+                "the signature names a rule set, but the dispatch selects no rule set".into(),
+            );
+        };
+        let value = Value::unnamed_variant("Some", [Value::u128(nonce.into())]);
+        let mut encoded_nonce = Vec::new();
+        scale::encode_as_type(&value, nonce_type, metadata.types(), &mut encoded_nonce)
+            .map_err(|e| format!("encoding fuel tank signature nonce: {e}"))?;
+        prefix.extend_from_slice(&genesis_hash);
+        prefix.extend_from_slice(tank_account);
+        prefix.extend_from_slice(rule_set_id);
+        prefix.extend_from_slice(&encoded_nonce);
+        signed_nonce = Some(value);
+    }
+
     let mut encode_settings = |signature: [u8; 64]| {
-        fields[signature_index].1 = Value::unnamed_variant(
-            "Some",
-            [Value::named_composite([
-                ("signature", Value::from_bytes(signature)),
-                ("expiry_block", Value::u128(expiration_block.into())),
-            ])],
-        );
+        let mut expirable = vec![
+            ("signature", Value::from_bytes(signature)),
+            ("expiry_block", Value::u128(expiration_block.into())),
+        ];
+        if let Some(nonce) = &signed_nonce {
+            expirable.push(("nonce", nonce.clone()));
+        }
+        fields[signature_index].1 =
+            Value::unnamed_variant("Some", [Value::named_composite(expirable)]);
         let settings = Value::unnamed_variant("Some", [Value::named_composite(fields.clone())]);
         let mut encoded = Vec::new();
         scale::encode_as_type(&settings, settings_type, metadata.types(), &mut encoded)
@@ -90,7 +131,8 @@ pub fn sign_dispatch(
     // Encode a placeholder first, so settings that cannot be encoded fail before anything is signed.
     encode_settings([0; 64])?;
 
-    let mut message = tx[call].to_vec();
+    let mut message = prefix;
+    message.extend_from_slice(&tx[call]);
     message.extend_from_slice(&public_key);
     message.extend_from_slice(&expiration_block.to_le_bytes());
     let encoded_settings = encode_settings(sign(&message))?;
@@ -103,6 +145,29 @@ pub fn sign_dispatch(
 
 /// The named fields of the dispatch settings, in metadata order. `None` is read as the runtime's
 /// default; a field that does not default to false or `None` is refused rather than guessed.
+/// The type of the `nonce` field of the signature in `Option<DispatchSettings>`, on runtimes whose
+/// signature has one.
+fn signature_nonce_type(metadata: &Metadata, settings_type: u32) -> Option<u32> {
+    let types = metadata.types();
+    let some = |id: u32| match &types.resolve(id)?.type_def {
+        TypeDef::Variant(option) => {
+            let some = option.variants.iter().find(|v| v.name == "Some")?;
+            Some(some.fields.first()?.ty.id)
+        }
+        _ => None,
+    };
+    let field = |id: u32, name: &str| match &types.resolve(id)?.type_def {
+        TypeDef::Composite(composite) => composite
+            .fields
+            .iter()
+            .find(|field| field.name.as_deref() == Some(name))
+            .map(|field| field.ty.id),
+        _ => None,
+    };
+    let signature = some(field(some(settings_type)?, "signature")?)?;
+    field(signature, "nonce")
+}
+
 fn dispatch_settings(
     encoded: &[u8],
     settings_type: u32,
@@ -268,14 +333,18 @@ mod tests {
     use crate::test_fixtures::load_metadata_from;
     use hex_literal::hex;
     use parity_scale_codec::{Compact, Decode, Encode};
+    use scale_info::Field;
     use scale_info::form::PortableForm;
-    use scale_info::{Field, TypeDef};
     use std::sync::Arc;
     use subxt_signer::sr25519::{self, Keypair};
 
     const CALLER: [u8; 32] =
         hex!("d8b96830921c8e9e027c0dca4a7e5d14d02308cbfd2361732b7aeb4fb9d16773");
     const EXPIRY: u32 = 13_143_648;
+    const GENESIS: [u8; 32] = [5; 32];
+    const NONCE: u64 = 9;
+    /// The first runtime whose signature names a nonce and covers the chain, tank and rule set.
+    const NONCE_RUNTIME: &str = "canary_matrix_1044_metadata.scale";
     const INNER: &[u8] = &hex!(
         "0a0300d8b96830921c8e9e027c0dca4a7e5d14d02308cbfd2361732b7aeb4fb9d167731300008a5d78456301"
     );
@@ -338,7 +407,7 @@ mod tests {
         let mut expected_message = inner.to_vec();
         expected_message.extend(CALLER);
         expected_message.extend(EXPIRY.to_le_bytes());
-        let output = sign_dispatch(input, metadata, CALLER, EXPIRY, |message| {
+        let output = sign_dispatch(input, metadata, GENESIS, CALLER, NONCE, EXPIRY, |message| {
             assert_eq!(message, expected_message);
             signer.sign(message).0
         })
@@ -372,7 +441,7 @@ mod tests {
 
     /// Check that `input` is refused without anything being signed, and return why.
     fn assert_refused(metadata: &Metadata, input: &[u8]) -> String {
-        sign_dispatch(input, metadata, CALLER, EXPIRY, |_| {
+        sign_dispatch(input, metadata, GENESIS, CALLER, NONCE, EXPIRY, |_| {
             panic!("must not sign a refused call")
         })
         .unwrap_err()
@@ -604,10 +673,18 @@ mod tests {
                 let input = dispatch(&metadata, "dispatch", &[0], &call, &[0]);
                 let signer = Keypair::from_secret_key([7; 32]).unwrap();
                 let message = [&call[..], &CALLER, &EXPIRY.to_le_bytes()].concat();
-                let output = sign_dispatch(&input, &metadata, CALLER, EXPIRY, |signed| {
-                    assert_eq!(signed, message);
-                    signer.sign(signed).0
-                })
+                let output = sign_dispatch(
+                    &input,
+                    &metadata,
+                    GENESIS,
+                    CALLER,
+                    NONCE,
+                    EXPIRY,
+                    |signed| {
+                        assert_eq!(signed, message);
+                        signer.sign(signed).0
+                    },
+                )
                 .unwrap();
                 // `decode_fields` builds values and recurses without bound, so check the bytes
                 // directly: everything up to the trailing `None` settings is unchanged.
@@ -696,5 +773,86 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn binds_the_signature_to_the_chain_tank_rule_set_and_nonce() {
+        let metadata = load_metadata_from(NONCE_RUNTIME);
+        let signer = Keypair::from_secret_key([7; 32]).unwrap();
+        // What `pallet_fuel_tanks::signature_payload` builds: the genesis hash, the tank, the rule
+        // set, the nonce, the call, the caller and the expiry block.
+        let expected_message = [
+            &GENESIS[..],
+            &[9; 32],
+            &7u32.to_le_bytes(),
+            &[1],
+            &(NONCE as u32).to_le_bytes(),
+            REMARK,
+            &CALLER,
+            &EXPIRY.to_le_bytes(),
+        ]
+        .concat();
+        for (settings, flags, create_account) in
+            [(vec![0], [0, 0], 0), (vec![1, 1, 0, 0, 1], [1, 0], 1)]
+        {
+            let input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &settings);
+            let output = sign_dispatch(
+                &input,
+                &metadata,
+                GENESIS,
+                CALLER,
+                NONCE,
+                EXPIRY,
+                |message| {
+                    assert_eq!(message, expected_message);
+                    signer.sign(message).0
+                },
+            )
+            .unwrap();
+            let before = decode_fields(&metadata, &input);
+            let after = decode_fields(&metadata, &output);
+            for ((name, original), (_, signed)) in before.iter().zip(&after) {
+                if name != "settings" {
+                    assert_eq!(signed, original, "{name} must be preserved byte-for-byte");
+                    continue;
+                }
+                assert_eq!(signed[..4], [1, flags[0], flags[1], 1]); // Some(signature)
+                let signature = sr25519::Signature(signed[4..68].try_into().unwrap());
+                assert!(sr25519::verify(
+                    &signature,
+                    &expected_message,
+                    &signer.public_key()
+                ));
+                let after_signature = [
+                    &EXPIRY.to_le_bytes()[..],
+                    &[1],
+                    &(NONCE as u32).to_le_bytes(),
+                    &[create_account],
+                ]
+                .concat();
+                assert_eq!(signed[68..], after_signature);
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_a_nonce_signature_it_cannot_bind() {
+        let metadata = load_metadata_from(NONCE_RUNTIME);
+        // The signature names one rule set, and a dispatch that selects none does not say which.
+        let error = assert_refused(
+            &metadata,
+            &dispatch(&metadata, "dispatch", &[0], REMARK, &[0]),
+        );
+        assert!(error.contains("selects no rule set"), "{error}");
+        // The tank's account is signed, so an address that needs a lookup is not accepted.
+        let mut by_address = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
+        by_address[2] = 3; // MultiAddress::Address32
+        let error = assert_refused(&metadata, &by_address);
+        assert!(error.contains("account id"), "{error}");
+        // A nonce the runtime's nonce type cannot hold.
+        let input = dispatch(&metadata, "dispatch", &[1, 7, 0, 0, 0], REMARK, &[0]);
+        sign_dispatch(&input, &metadata, GENESIS, CALLER, u64::MAX, EXPIRY, |_| {
+            panic!("must not sign a refused call")
+        })
+        .unwrap_err();
     }
 }
