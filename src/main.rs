@@ -20,7 +20,15 @@ pub type SubstrateClient = OfflineClient<EnjinConfig>;
 
 pub const DEFAULT_PLATFORM_URL: &str = "https://platform.enjin.io/graphql/daemon";
 pub const TX_MORTALITY: u64 = 64;
-pub const DUMMY_TX_MORTALITY: u64 = 14_400;
+/// Mortality of the abandon (dummy) extrinsic. It must stay at or below 4096:
+/// for longer periods `Era::mortal` quantizes the phase, so the runtime
+/// re-derives a birth block that is not the signing block whenever the signing
+/// block is not on the quantization grid, and the signature (which commits to
+/// the signing block's hash) is rejected. A longer period would not buy any
+/// lifetime anyway: once the birth block falls out of `System::BlockHashCount`
+/// (250 on Matrix, 4096 on the relay chains) the runtime rejects the extrinsic
+/// as `AncientBirthBlock`.
+pub const DUMMY_TX_MORTALITY: u64 = 4_096;
 
 mod chain_info;
 mod crypto;
