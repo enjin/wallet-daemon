@@ -8,4 +8,9 @@ ignore = [
     # ruzstd 0.8 decompression bomb (DoS). Only reachable through subxt's optional light-client dependency
     # smoldot, which is not enabled (features = ["native"]); the crate is in Cargo.lock but never compiled.
     "RUSTSEC-2026-0344",
+    # curve25519-dalek 4.1 AVX-512 backend miscomputes scalar multiplication (added 2026-12-08). 4.1.3 selects that
+    # backend only when built with a nightly rustc; every build here is stable (rust-toolchain.toml, the Dockerfile,
+    # the release workflows). The fix (5.1) is unreachable: schnorrkel 0.11.5, the latest, needs ^4.1.3.
+    # Re-check if the toolchain ever moves to nightly.
+    "RUSTSEC-2026-0620",
 ]
