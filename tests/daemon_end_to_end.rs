@@ -11,9 +11,10 @@ use std::time::Duration;
 use subxt::ext::frame_decode::extrinsics::decode_extrinsic;
 use subxt_signer::sr25519;
 use support::{
-    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CURRENT_BLOCK, Daemon, FUEL_TANK_INNER_CALL,
-    FUEL_TANK_PAYLOAD_1031, FUEL_TANK_PAYLOAD_1041, MockPlatform, PendingTx, PopulateBehaviour,
-    Runtime, SignBehaviour,
+    CANARY_MATRIX_1031, CANARY_MATRIX_1041, CANARY_MATRIX_1044, CANARY_MATRIX_GENESIS,
+    CURRENT_BLOCK, Daemon, FUEL_TANK, FUEL_TANK_INNER_CALL, FUEL_TANK_PAYLOAD_1031,
+    FUEL_TANK_PAYLOAD_1041, FUEL_TANK_RULE_SET, MockPlatform, PendingTx, PopulateBehaviour,
+    Runtime, SIGNATURE_PAYLOAD_VERSION_2, SignBehaviour,
 };
 
 /// Generous, because a cold `cargo test` may still be linking the binary.
@@ -56,7 +57,7 @@ fn managed_wallet(root: [u8; 32], external_id: i64) -> [u8; 32] {
 
 #[tokio::test]
 async fn a_fuel_tank_dispatch_is_signed_for_its_caller_by_the_fuel_tank_wallet() {
-    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1031, FUEL_TANK_PAYLOAD_1031, &[]).await;
+    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1031, FUEL_TANK_PAYLOAD_1031, &[], &[]).await;
 }
 
 #[tokio::test]
@@ -64,15 +65,71 @@ async fn a_fuel_tank_dispatch_on_matrixchain_1041_keeps_the_settings_it_was_sent
     // The layout that made the rule set optional and added `create_account`
     // after the signature, with `create_account` set as in the payload
     // reported from canary.
-    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1041, FUEL_TANK_PAYLOAD_1041, &[1]).await;
+    assert_fuel_tank_dispatch_signed(CANARY_MATRIX_1041, FUEL_TANK_PAYLOAD_1041, &[1], &[]).await;
+}
+
+#[tokio::test]
+async fn a_fuel_tank_dispatch_on_signature_payload_version_2_names_its_chain_and_fuel_tank() {
+    // A runtime that reports `RequireSignaturePayloadVersion` 2 refuses a
+    // signature that does not start with the chain's genesis hash, the fuel
+    // tank, the rule set and the nonce it names, and a runtime that does not
+    // report it refuses one that does. The daemon names no nonce: one zero
+    // byte, both signed and sent.
+    let no_nonce = [0];
+    let signed_first = [
+        &CANARY_MATRIX_GENESIS[..],
+        &FUEL_TANK,
+        &FUEL_TANK_RULE_SET.to_le_bytes(),
+        &no_nonce,
+    ]
+    .concat();
+    // The nonce is the signature's last field, before `create_account`.
+    let after_signature = [no_nonce[0], 1];
+    assert_fuel_tank_dispatch_signed(
+        SIGNATURE_PAYLOAD_VERSION_2,
+        FUEL_TANK_PAYLOAD_1041,
+        &after_signature,
+        &signed_first,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_fuel_tank_dispatch_on_matrixchain_1044_names_its_chain_and_fuel_tank() {
+    // The same as above for the runtime as Canary Matrixchain reports it,
+    // rather than a fixture edited to model one.
+    let no_nonce = [0];
+    let signed_first = [
+        &CANARY_MATRIX_GENESIS[..],
+        &FUEL_TANK,
+        &FUEL_TANK_RULE_SET.to_le_bytes(),
+        &no_nonce,
+    ]
+    .concat();
+    let after_signature = [no_nonce[0], 1];
+    assert_fuel_tank_dispatch_signed(
+        CANARY_MATRIX_1044,
+        FUEL_TANK_PAYLOAD_1041,
+        &after_signature,
+        &signed_first,
+    )
+    .await;
 }
 
 /// Have the daemon on `runtime` sign `payload`, a fuel tank dispatch by
 /// wallet 42 with a fuel tank signature from wallet 7, and check what it
-/// submits. The settings must end with `after_signature`, as sent.
-async fn assert_fuel_tank_dispatch_signed(runtime: Runtime, payload: &str, after_signature: &[u8]) {
+/// submits. The settings must end with `after_signature`, and the signature
+/// must be over `signed_first` and then the call, wallet 42 and the expiry.
+async fn assert_fuel_tank_dispatch_signed(
+    runtime: Runtime,
+    payload: &str,
+    after_signature: &[u8],
+    signed_first: &[u8],
+) {
     // A fuel tank's RequireSignature rule checks a signature over the inner
-    // call, the account dispatching it and an expiry block. The dispatching
+    // call, the account dispatching it and an expiry block, after the chain,
+    // the fuel tank, the rule set and no nonce from payload version 2 on. The
+    // dispatching
     // account is the wallet signing the extrinsic, the signature comes from
     // another wallet, and both are derived from the daemon's key; so this
     // pins down which key plays which role.
@@ -140,17 +197,24 @@ async fn assert_fuel_tank_dispatch_signed(runtime: Runtime, payload: &str, after
     assert_eq!(
         &settings[72..],
         after_signature,
-        "the settings after the signature must be kept as sent"
+        "the settings after the expiry: no nonce on payload version 2, then the rest as sent"
     );
     assert_eq!(
         expiry,
         CURRENT_BLOCK + 64,
         "the signature outlives the extrinsic's mortality"
     );
-    let message = [&FUEL_TANK_INNER_CALL[..], &caller, &expiry.to_le_bytes()].concat();
+    let message = [
+        signed_first,
+        &FUEL_TANK_INNER_CALL,
+        &caller,
+        &expiry.to_le_bytes(),
+    ]
+    .concat();
     assert!(
         sr25519::verify(&signature, &message, &sr25519::PublicKey(fuel_tank_wallet)),
-        "the fuel tank signature must be wallet 7's, over the call, wallet 42 and the expiry; logs:\n{}",
+        "the fuel tank signature must be wallet 7's, over {} and then the call, wallet 42 and the expiry; logs:\n{}",
+        hex::encode(signed_first),
         daemon.dump_logs()
     );
     assert!(
