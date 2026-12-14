@@ -16,7 +16,7 @@ overflow-checks = true
 dotenvy = "0.15.7"
 tracing = "0.1.41"
 rpassword = "7.4.0"
-subxt = { version = "0.50.0", default-features = false, features = ["native"] }
+subxt = { version = "0.51.1", default-features = false, features = ["native"] }
 subxt-signer = "0.50.0"
 backon = "1.5.2"
 tokio = { version = "1.47.1", features = [
