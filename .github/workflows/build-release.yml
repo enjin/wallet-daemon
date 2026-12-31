@@ -48,7 +48,7 @@ jobs:
         run: cargo build --release
 
       - name: Archive ${{ matrix.target }}
-        uses: vimtor/action-zip@v1.2
+        uses: vimtor/action-zip@v1.3
         with:
           files: >-
             target/${{ matrix.target }}/release/wallet-daemon${{
